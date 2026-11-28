@@ -190,7 +190,7 @@ function relaxMatch(cost, prevPos, prevLen, prevDist, i, ci, lenCost, dc, mLen, 
   }
 }
 
-function parseBlock(data, start, end, litBits, distBits, head, prev, chainLimit = CHAIN) {
+function parseBlock(data, start, end, litBits, distBits, head, prev, chainLimit = CHAIN, deadlineMs = Infinity) {
   const bl = end - start;
   const cost = new Float64Array(bl + 1);
   cost.fill(Infinity);
@@ -204,6 +204,12 @@ function parseBlock(data, start, end, litBits, distBits, head, prev, chainLimit 
     lenCost[L] = litBits[257 + c] + LEN_EXTRA[c];
   }
   for (let i = 0; i < bl; i++) {
+    // Deadline check, cheap (once per 4096 positions): returns null so the
+    // caller can fall back gracefully (pass-1 symbols, or stored blocks).
+    // The parse state left behind (partial hash-chain inserts) stays valid:
+    // every inserted position is a real earlier position with a valid
+    // 3-byte hash, so later blocks can still match against it.
+    if ((i & 4095) === 0 && Date.now() > deadlineMs) return null;
     const ci = cost[i];
     if (ci === Infinity) continue;
     const a = start + i;
@@ -388,7 +394,18 @@ function emitStored(bw, data, start, end, isFinal) {
 // ---------- top level: one zlib stream for `data` ----------
 // Candidates are compared by emitting into the shared bit writer with its
 // state (pos/bitbuf/bitcnt) saved and restored between tries.
-export function deflateOptimal(data) {
+// opts: { softMs, hardMs } — absolute Date.now() deadlines (Infinity = off).
+// Past softMs the expensive pass-2 parse is skipped and the pass-1 symbols
+// are emitted instead; past hardMs (or if pass 1 itself aborts) the block is
+// emitted stored. Either way the stream stays valid and the function always
+// returns. Returns { z, degraded } where degraded is true when any block
+// used a deadline fallback.
+export function deflateOptimal(data, opts = {}) {
+  const softMs = opts.softMs ?? Infinity;
+  const hardMs = opts.hardMs ?? Infinity;
+  const debug = process.env.PNG_SQUEEZE_DEBUG === '1';
+  const log = (m) => { if (debug) console.error('[png-squeeze guard] ' + m); };
+  let degraded = false;
   const n = data.length;
   const head = new Int32Array(32768).fill(-1);
   const prev = new Int32Array(n).fill(-1);
@@ -403,8 +420,23 @@ export function deflateOptimal(data) {
     const be = Math.min(n, bs + BLOCK);
     const isFinal = be === n;
     const headSnap = head.slice();
-    const r1 = parseBlock(data, bs, be, fixedLitBits, fixedDistBits, head, prev, 32);
+    if (Date.now() > hardMs) {
+      // Even a pass-1 parse is unaffordable: emit the block stored (valid,
+      // just uncompressed) and move on. Bounded to a memcpy.
+      emitStored(bw, data, bs, be, isFinal);
+      degraded = true;
+      log('block ' + bs + ': stored (hard deadline)');
+      continue;
+    }
+    const r1 = parseBlock(data, bs, be, fixedLitBits, fixedDistBits, head, prev, 32, hardMs);
     head.set(headSnap);
+    if (r1 === null) {
+      // Pass 1 aborted mid-block (hard deadline hit inside the parse).
+      emitStored(bw, data, bs, be, isFinal);
+      degraded = true;
+      log('block ' + bs + ': stored (pass-1 aborted)');
+      continue;
+    }
     const { litFreq, distFreq } = freqsOf(r1);
     const litLen = huffmanLengths(litFreq, 15);
     const distLen = huffmanLengths(distFreq, 15);
@@ -414,7 +446,27 @@ export function deflateOptimal(data) {
     // DP emit it "for free". Cost it at its fixed-Huffman length instead.
     for (let i = 0; i < 288; i++) dynLitBits[i] = litLen[i] > 0 ? litLen[i] : FIXED_LIT[i];
     for (let i = 0; i < 30; i++) dynDistBits[i] = distLen[i] > 0 ? distLen[i] : 5;
-    const r2 = parseBlock(data, bs, be, dynLitBits, dynDistBits, head, prev);
+    // Pass 2 (chain 128, dynamic costs) is the expensive half of the parse;
+    // past the soft deadline the pass-1 symbols are good enough to emit.
+    // When pass 2 is skipped entirely its chain inserts never happened, so
+    // seed the hash chains with this block's positions to keep cross-block
+    // matching alive for later blocks. (When pass 2 aborts mid-block its
+    // partial inserts already stand, so no seeding: re-inserting a position
+    // would corrupt the chain into a self-loop.)
+    let r2 = r1;
+    if (Date.now() <= softMs) {
+      const p2 = parseBlock(data, bs, be, dynLitBits, dynDistBits, head, prev, CHAIN, softMs);
+      if (p2 !== null) r2 = p2;
+      else { degraded = true; log('block ' + bs + ': pass-2 aborted, using pass-1 symbols'); }
+    } else {
+      degraded = true;
+      log('block ' + bs + ': pass-2 skipped (soft deadline)');
+      for (let a = bs; a < be && a + 2 < data.length; a++) {
+        const h = ((data[a] << 10) ^ (data[a + 1] << 5) ^ data[a + 2]) & 0x7fff;
+        prev[a] = head[h];
+        head[h] = a;
+      }
+    }
     const rawLen = be - bs;
     const s0 = save();
     emitDynamic(bw, r2, isFinal);
@@ -436,13 +488,17 @@ export function deflateOptimal(data) {
   out[3 + bw.pos] = (ad >>> 16) & 255;
   out[4 + bw.pos] = (ad >>> 8) & 255;
   out[5 + bw.pos] = ad & 255;
-  return out;
+  return { z: out, degraded };
 }
 
 // Cheap ranking proxy: ONE parse pass (fixed Huffman costs, chain 32) +
 // best of fixed/dynamic emit from those symbols. Returns the byte size only.
 // Used to re-rank near-tied screen candidates without a full optimal encode.
-export function proxySize(data) {
+// opts: { hardMs } — if the parse aborts past the hard deadline, returns
+// MAX_SAFE_INTEGER so the caller treats this candidate as unranked (and
+// falls back to its zlib-9 size in the min() comparison).
+export function proxySize(data, opts = {}) {
+  const hardMs = opts.hardMs ?? Infinity;
   const n = data.length;
   const head = new Int32Array(32768).fill(-1);
   const prev = new Int32Array(n).fill(-1);
@@ -456,7 +512,9 @@ export function proxySize(data) {
   for (let bs = 0; bs < n; bs += BLOCK) {
     const be = Math.min(n, bs + BLOCK);
     const isFinal = be === n;
-    const r1 = parseBlock(data, bs, be, fixedLitBits, fixedDistBits, head, prev, 32);
+    if (Date.now() > hardMs) return Number.MAX_SAFE_INTEGER;
+    const r1 = parseBlock(data, bs, be, fixedLitBits, fixedDistBits, head, prev, 32, hardMs);
+    if (r1 === null) return Number.MAX_SAFE_INTEGER;
     const rawLen = be - bs;
     const s0 = save();
     emitDynamic(bw, r1, isFinal);
@@ -477,7 +535,7 @@ export function proxySize(data) {
 export function selfTest() {
   const data = new Uint8Array(200000);
   for (let i = 0; i < data.length; i++) data[i] = (i * 7 + ((i >> 8) & 3)) & 255;
-  const z = deflateOptimal(data);
+  const z = deflateOptimal(data).z;
   const back = inflateSync(z);
   if (back.length !== data.length) throw new Error('length mismatch');
   for (let i = 0; i < data.length; i++) if (back[i] !== data[i]) throw new Error('byte mismatch at ' + i);

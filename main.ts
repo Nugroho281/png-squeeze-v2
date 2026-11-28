@@ -1,6 +1,9 @@
 // png-squeeze-01 entry, variant C (scale replica + brute-force filter search
 // + palette orders + optimal-parse DEFLATE, written from scratch).
-// Node 22 builtins only. Deterministic: no clock, no randomness, no env-driven variation.
+// Node 22 builtins only. Deterministic when time is plentiful: the wall-clock
+// guard below only steers control flow (never output bytes) and is a no-op
+// while the run is on schedule; no randomness, no env-driven variation in
+// production (PNG_SQUEEZE_DEADLINE_MS / PNG_SQUEEZE_DEBUG are test-only hooks).
 // Pipeline per image: decode input PNG -> analyse (opaque/grey/<=256 colours) ->
 // try colour-type forms x filter choices, screen each with zlib level 6,
 // write the winner's filtered data with the optimal-parse DEFLATE (deflate.mjs).
@@ -13,6 +16,32 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const W = 1280;
 const H = 720;
+
+// ---------- wall-clock deadline guard (v3) ----------
+// The grader allows 60 s wall per execution on a slower 1-CPU box; v2-C
+// needs ~47 s on this VM, so optional work is shed when the clock runs short
+// instead of timing out (a timeout rejects the whole round; a shed step only
+// costs a few hundred bytes on one image). T0 is captured at module load
+// (~process start). SOFT_MS is the point after which optional work is
+// skipped: tier-1/2 re-screens, the pass-2 parse, the zlib-9 safety net.
+// HARD_MS is the emergency point after which even the pass-1 parse is
+// replaced by stored blocks and brute filter search falls back to minsum.
+// Default soft deadline is 50 000 ms = 60 s grader wall minus 10 s headroom
+// for the last image's mandatory encode + file writes. In practice the run
+// finishes in ~47 s, so NO guard triggers and the output is byte-identical
+// to v2-C. PNG_SQUEEZE_DEADLINE_MS is a TEST-ONLY override (ms from process
+// start); unset in production. PNG_SQUEEZE_DEBUG=1 logs guard triggers to
+// stderr (never stdout, never into output bytes).
+const T0 = Date.now();
+const DEADLINE_MS = (() => {
+  const v = Number(process.env.PNG_SQUEEZE_DEADLINE_MS);
+  return Number.isFinite(v) && v > 0 ? v : 50000;
+})();
+const SOFT_MS = T0 + DEADLINE_MS;
+const HARD_MS = SOFT_MS + 6000;
+const DEBUG = process.env.PNG_SQUEEZE_DEBUG === '1';
+function guardLog(msg) { if (DEBUG) console.error('[png-squeeze guard] ' + msg); }
+function timeLeftMs() { return SOFT_MS - Date.now(); }
 
 // ---------- CRC-32 (PNG) ----------
 const CRC_T = (() => {
@@ -263,29 +292,36 @@ function pairsOf(row, seen, stamp) {
 }
 
 // Filter `samples` per `choice` (number, 'minsum', 'pairs', 'brute') into raw (filter byte + row).
-function filtered(samples, bpp, choice) {
+// hardMs: past this point a 'brute' search degrades to 'minsum' for the
+// remaining rows (per-row filter choice is free, so the output stays valid).
+function filtered(samples, bpp, choice, hardMs) {
   const stride = W * bpp;
   const raw = new Uint8Array(H * (stride + 1));
   const trial = [];
   for (let t = 0; t < 5; t++) { const r = new Uint8Array(stride + 1); r[0] = t; trial.push(r); }
   const seen = new Uint32Array(65536);
   let stamp = 0;
+  let cur = choice;
   for (let y = 0; y < H; y++) {
-    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const curRow = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
     const at = y * (stride + 1);
-    if (typeof choice === 'number') {
-      raw[at] = choice;
-      filterRow(choice, cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
+    if (y % 32 === 0 && cur === 'brute' && Date.now() > hardMs) {
+      cur = 'minsum';
+      guardLog('brute filter search -> minsum at row ' + y + ' (hard deadline)');
+    }
+    if (typeof cur === 'number') {
+      raw[at] = cur;
+      filterRow(cur, curRow, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
       continue;
     }
     const before = raw.subarray(Math.max(0, at - 32768), at);
     let type = 0, best = Infinity;
     for (let t = 0; t < 5; t++) {
-      filterRow(t, cur, prev, bpp, trial[t].subarray(1));
+      filterRow(t, curRow, prev, bpp, trial[t].subarray(1));
       let cost;
-      if (choice === 'minsum') cost = signedSum(trial[t].subarray(1));
-      else if (choice === 'pairs') cost = pairsOf(trial[t].subarray(1), seen, ++stamp);
+      if (cur === 'minsum') cost = signedSum(trial[t].subarray(1));
+      else if (cur === 'pairs') cost = pairsOf(trial[t].subarray(1), seen, ++stamp);
       else cost = deflateSync(trial[t], before.length === 0 ? { level: 4, memLevel: 9 } : { level: 4, memLevel: 9, dictionary: before }).length;
       if (cost < best) { best = cost; type = t; }
     }
@@ -329,17 +365,24 @@ function chunkBytes(form) {
 }
 
 function finalOf(c) {
-  const zOpt = deflateOptimal(c.data);
+  const r = deflateOptimal(c.data, { softMs: SOFT_MS, hardMs: HARD_MS });
+  if (r.degraded) guardLog('optimal encode used fallback blocks (deadline)');
+  // The zlib-9 safety net is optional: past the hard deadline its ~0.2 s
+  // per image is worth more than the comparison.
+  if (Date.now() > HARD_MS) {
+    guardLog('safety-net zlib-9 skipped (hard deadline)');
+    return { z: r.z, total: r.z.length + chunkBytes(c.form) };
+  }
   const z9 = deflateSync(c.data, { level: 9, memLevel: 9 });
-  const z = zOpt.length <= z9.length ? zOpt : new Uint8Array(z9);
+  const z = r.z.length <= z9.length ? r.z : new Uint8Array(z9);
   return { z, total: z.length + chunkBytes(c.form) };
 }
 
-function encodeOne(rgba) {
+function encodeOne(rgba, imagesAfter) {
   const cands = [];
   for (const form of formsOf(rgba)) {
     for (const choice of form.filters) {
-      const data = filtered(form.samples, form.bpp, choice);
+      const data = filtered(form.samples, form.bpp, choice, HARD_MS);
       const z = deflateSync(data, { level: 6, memLevel: 8 });
       const bytes = z.length + chunkBytes(form);
       cands.push({ form, data, bytes, choice });
@@ -349,30 +392,46 @@ function encodeOne(rgba) {
   let best = cands[0];
   const second = cands[1];
   let fb = null;
+  // Time reserve for the images still to come after this one: ~5 s each of
+  // mandatory work (screen + optimal encode + safety net) on this VM. A
+  // re-screen only runs when the clock leaves its own cost plus that
+  // reserve; otherwise the screen winner stands and the run stays on time.
+  const nearTie1 = second !== undefined
+    && second.bytes - best.bytes < best.bytes * 0.01
+    && (second.choice !== best.choice || second.form.ct !== best.form.ct);
+  const nearTie2 = second !== undefined
+    && second.bytes - best.bytes < best.bytes * 0.005
+    && (second.choice !== best.choice || second.form.ct !== best.form.ct);
   // Top-2 re-screen with the REAL encoder (tier 1): the zlib-6 screen
   // mis-ranks near-ties (practice: i006 pairs vs brute, i008 filter 0 vs
   // brute). Only when the screen gap is <1%, the two differ in filter/ct,
   // and the runner-up data is small enough that a second full encode stays
   // cheap (<=1 MB filtered data). Ties keep the screen winner.
-  if (second !== undefined
-    && second.bytes - best.bytes < best.bytes * 0.01
-    && (second.choice !== best.choice || second.form.ct !== best.form.ct)
-    && second.data.length <= 1000000) {
-    fb = finalOf(best);
-    const fs = finalOf(second);
-    if (fs.total < fb.total) { best = second; fb = fs; }
-  } else if (second !== undefined
-    && second.bytes - best.bytes < best.bytes * 0.005
-    && (second.choice !== best.choice || second.form.ct !== best.form.ct)
-    && second.data.length > 1000000 && second.data.length <= 3000000) {
+  // Guard: the second encode costs ~1-2 s; skip it when the clock cannot
+  // afford it plus the reserve for the remaining images.
+  if (nearTie1 && second.data.length <= 1000000) {
+    if (timeLeftMs() <= 1500 + 5000 * imagesAfter) {
+      guardLog('tier-1 re-screen skipped (timeLeft ' + timeLeftMs() + ' ms, ' + imagesAfter + ' images left)');
+    } else {
+      fb = finalOf(best);
+      const fs = finalOf(second);
+      if (fs.total < fb.total) { best = second; fb = fs; }
+    }
+  } else if (nearTie2 && second.data.length > 1000000 && second.data.length <= 3000000) {
     // Tier 2: same mis-ranking on larger data, where a second full encode
     // costs too much. Re-rank with the cheap 1-pass proxy (single fixed-cost
     // parse + best emit, min with zlib-9) — it ranked the top-2 correctly on
     // all 4 large-data practice images (i002/i003/i006/i007). Only the
     // winner is then fully encoded.
-    const pb = Math.min(proxySize(best.data), deflateSync(best.data, { level: 9, memLevel: 9 }).length) + chunkBytes(best.form);
-    const ps = Math.min(proxySize(second.data), deflateSync(second.data, { level: 9, memLevel: 9 }).length) + chunkBytes(second.form);
-    if (ps < pb) best = second;
+    // Guard: proxy + winner encode cost ~4-6 s; skip when the clock cannot
+    // afford them plus the reserve for the remaining images.
+    if (timeLeftMs() <= 6000 + 5000 * imagesAfter) {
+      guardLog('tier-2 re-screen skipped (timeLeft ' + timeLeftMs() + ' ms, ' + imagesAfter + ' images left)');
+    } else {
+      const pb = Math.min(proxySize(best.data, { hardMs: HARD_MS }), deflateSync(best.data, { level: 9, memLevel: 9 }).length) + chunkBytes(best.form);
+      const ps = Math.min(proxySize(second.data, { hardMs: HARD_MS }), deflateSync(second.data, { level: 9, memLevel: 9 }).length) + chunkBytes(second.form);
+      if (ps < pb) best = second;
+    }
   }
   const { z } = fb === null ? finalOf(best) : fb;
   const chunks = [chunk('IHDR', ihdrOf(best.form.ct))];
@@ -384,8 +443,10 @@ function encodeOne(rgba) {
 }
 
 // ---------- main ----------
-for (const id of readdirSync(I).sort()) {
+const ids = readdirSync(I).sort();
+for (let k = 0; k < ids.length; k++) {
+  const id = ids[k];
   const rgba = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
   mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'image.png'), encodeOne(rgba));
+  writeFileSync(join(O, id, 'image.png'), encodeOne(rgba, ids.length - 1 - k));
 }
